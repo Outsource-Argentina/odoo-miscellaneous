@@ -7,12 +7,13 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg2
+import psycopg2.errorcodes
 from markupsafe import Markup
 from odoo import fields, tools
 from odoo.addons.base_bg.models.base_bg import BaseBg
 from odoo.addons.base_bg.models.bg_job import MAX_ACQUIRE_RETRIES, ORPHAN_SWEEP_GRACE
-from odoo.exceptions import UserError
-from odoo.tests.common import TransactionCase
+from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.tests.common import TransactionCase, new_test_user
 
 
 class TestBgJob(TransactionCase):
@@ -471,6 +472,44 @@ class TestBgJob(TransactionCase):
         mock_method.assert_called_once()
         mock_notify.assert_not_called()
 
+    def test_run_retries_saving_the_error_on_concurrency(self):
+        """A concurrent write while saving a job's error retries the save instead of leaving the job running."""
+        target_job = self._create_job(name="Concurrency Target")
+        runner_job = self._create_job(
+            name="Concurrency Runner",
+            model="bg.job",
+            method="dummy_fail_method",
+            state="running",
+            max_retries=3,
+            kwargs_json={"_record_ids": [target_job.id]},
+        )
+        handle_job_error = type(runner_job)._handle_job_error
+        errors = []
+
+        class Collision(psycopg2.errors.SerializationFailure):
+            pgcode = psycopg2.errorcodes.SERIALIZATION_FAILURE  # retrying logs it; a hand-built error has none
+
+        def collide_once(job, error):
+            errors.append(error)
+            if len(errors) == 1:
+                raise Collision("could not serialize access due to concurrent update")
+            return handle_job_error(job, error)
+
+        with (
+            patch.object(type(target_job), "dummy_fail_method", create=True, side_effect=ValueError("boom")),
+            patch.object(type(runner_job), "_handle_job_error", autospec=True, side_effect=collide_once),
+            patch.object(self.env.cr, "commit"),
+            patch.object(self.env.cr, "rollback"),
+            patch("odoo.service.model.time.sleep"),
+            patch("odoo.addons.base_bg.models.bg_job._logger.warning"),
+        ):
+            runner_job.run()
+
+        self.assertEqual(len(errors), 2, "the error is saved again after the collision")
+        self.assertTrue(all(isinstance(error, ValueError) for error in errors))
+        self.assertEqual(runner_job.state, "enqueued")
+        self.assertEqual(runner_job.retry_count, 1)
+
     def test_bg_enqueue_applies_custom_priority(self):
         """bg_enqueue must propagate the provided priority into bg.job."""
         job_name = f"Priority Test Job {uuid4().hex}"
@@ -488,13 +527,16 @@ class TestBgJob(TransactionCase):
         self.assertEqual(job.priority, 3)
 
     def test_bg_enqueue_filters_unserializable_context_entries(self):
-        """Only JSON-safe context keys should be stored in bg.job."""
+        """Only JSON-safe context keys that do not belong to the enqueuing cron run are stored."""
         job_name = f"Context Test Job {uuid4().hex}"
         partners = self.env["res.partner"].create([{"name": "Test Partner"}])
         with patch.object(BaseBg, "_trigger_crons"):
             self.env["base.bg"].with_context(
                 serializable_flag="ok",
                 unserializable_env=self.env,
+                ir_cron_progress_id=1,
+                cron_id=1,
+                cron_end_time=1.0,
             ).bg_enqueue_records(partners, "dummy_context_method", name=job_name)
 
         job = self._job_by_name(job_name)
@@ -1067,6 +1109,36 @@ class TestBgJob(TransactionCase):
             self.assertLessEqual(deleted, 1)
         self.assertFalse(jobs.exists())
 
+    def test_fail_notification_error_keeps_job_failed_and_cancels_batch(self):
+        """A notification error in fail() must not undo the failure nor skip the batch cancel."""
+        batch_key = str(uuid4())
+        partner = self.env["res.partner"].create({"name": "Failing Job Partner"})
+        job1 = self._create_job(
+            name="Failing Job",
+            batch_key=batch_key,
+            state="running",
+            method="no_such_method",
+            kwargs_json={"_record_ids": [partner.id]},
+            max_retries=1,
+        )
+        job2 = self._create_job(name="Next Job", batch_key=batch_key, state="waiting")
+        job1.next_job_id = job2.id
+
+        with (
+            patch.object(type(job1), "_notify_user", side_effect=AccessError("no access to discuss.channel")),
+            patch.object(BaseBg, "_trigger_crons"),
+            patch.object(self.env.cr, "commit"),
+            patch.object(self.env.cr, "rollback"),
+            patch("odoo.addons.base_bg.models.bg_job._logger.error"),
+            self.assertLogs("odoo.addons.base_bg.models.bg_job", level="WARNING") as logs,
+        ):
+            job1.run()
+
+        self.assertEqual(job1.state, "failed")
+        self.assertEqual(job1.retry_count, 1)
+        self.assertEqual(job2.state, "canceled")
+        self.assertIn("notification failed", logs.output[0])
+
     def test_run_notification_failure_keeps_job_done(self):
         """A failed notification must not roll back nor retry a job that already finished."""
         partner = self.env["res.partner"].create({"name": "Notify Failure Partner"})
@@ -1094,3 +1166,45 @@ class TestBgJob(TransactionCase):
         self.assertEqual(job.retry_count, 0)
         self.assertEqual(partner.function, "written by the job")
         self.assertIn("notification failed", logs.output[0])
+
+    def test_failed_job_keeps_the_type_of_an_exception_without_message(self):
+        """An exception whose str() is empty (MemoryError) must not leave a blank error behind."""
+        job = self._create_job(name="Out Of Memory", state="running", max_retries=1)
+        with patch("odoo.addons.base_bg.models.bg_job._logger.error") as log_error:
+            requeued = job._handle_job_error(MemoryError())
+
+        self.assertFalse(requeued)
+        job.invalidate_recordset()
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(job.error_message, "MemoryError")
+        self.assertIsInstance(log_error.call_args.kwargs["exc_info"], MemoryError)
+
+    def test_failed_job_error_message_keeps_non_empty_messages(self):
+        """A non-empty message and a plain string are stored as they come."""
+        self.assertEqual(self.BgJob._get_error_message(KeyError("date")), "'date'")
+        self.assertEqual(self.BgJob._get_error_message(UserError("Select a company")), "Select a company")
+        self.assertEqual(self.BgJob._get_error_message("Job timed out"), "Job timed out")
+
+    def test_retry_of_business_error_logs_no_traceback(self):
+        """A UserError is expected: its retry is logged without a traceback."""
+        job = self._create_job(name="Business Error", state="running", max_retries=2)
+        with patch("odoo.addons.base_bg.models.bg_job._logger.warning") as log_warning:
+            job._handle_job_error(UserError("Select a company"))
+
+        self.assertIsNone(log_warning.call_args.kwargs["exc_info"])
+
+    def test_internal_user_cannot_touch_other_users_jobs(self):
+        """An internal user only sees and changes the jobs they created."""
+        user = new_test_user(self.env, login="bg_job_internal", groups="base.group_user")
+        admin_job = self._create_job(name="Admin Job")
+        own_job = self.BgJob.with_user(user).create(
+            {"name": "Own Job", "model": "res.partner", "method": "exists", "batch_key": str(uuid4())}
+        )
+
+        self.assertEqual(self.BgJob.with_user(user).search([("id", "in", (admin_job | own_job).ids)]), own_job)
+        with self.assertRaises(AccessError):
+            admin_job.with_user(user).write({"method": "unlink"})
+        with self.assertRaises(AccessError):
+            admin_job.with_user(user).finish()
+        with self.assertRaises(ValidationError):
+            own_job.with_user(user).next_job_id = admin_job
