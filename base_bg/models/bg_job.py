@@ -5,12 +5,13 @@
 import logging
 import random
 from datetime import timedelta
+from functools import partial
 
 import psycopg2
 from markupsafe import Markup, escape
 from odoo import _, api, fields, models, tools
-from odoo.exceptions import UserError
-from odoo.service.model import PG_CONCURRENCY_EXCEPTIONS_TO_RETRY
+from odoo.exceptions import UserError, ValidationError
+from odoo.service.model import PG_CONCURRENCY_EXCEPTIONS_TO_RETRY, retrying
 from odoo.tools import SQL
 
 _logger = logging.getLogger(__name__)
@@ -139,6 +140,12 @@ class BgJob(models.Model):
     # Partial index for the queue read by _get_next_job and _has_eligible_jobs
     _queue_idx = models.Index("(priority, create_date, id) WHERE state = 'enqueued'")
 
+    @api.constrains("next_job_id")
+    def _check_next_job_id(self):
+        for job in self.sudo().filtered("next_job_id"):
+            if job.next_job_id.create_uid != job.create_uid:
+                raise ValidationError(_("The next job must belong to the same user"))
+
     @api.depends("start_time", "end_time")
     def _compute_duration(self):
         for job in self:
@@ -235,8 +242,8 @@ class BgJob(models.Model):
         except Exception as e:
             self.env.cr.rollback()  # pylint: disable=invalid-commit
             self.env.invalidate_all()
-            self._handle_job_error(e)
-            self.env.cr.commit()  # pylint: disable=invalid-commit
+            # Saving the error can collide with a concurrent write: retry it, so the job does not stay running.
+            retrying(partial(self._handle_job_error, e), self.env)
             return
 
         if result:
@@ -304,7 +311,12 @@ class BgJob(models.Model):
             if records:
                 links = [record._get_html_link() for record in records]
                 message += Markup("<br/>") + escape(_("Related records: %s")) % Markup(", ").join(links)
-            self._notify_user(message)
+            # Best effort: a notification error must not hide the job error nor skip the batch cancel.
+            try:
+                with self.env.cr.savepoint():
+                    self._notify_user(message)
+            except Exception:
+                _logger.warning("Job %s failed but its user notification failed", self.name, exc_info=True)
 
     def cancel(self, message: str | None = None):
         """Cancel the jobs received."""
@@ -362,7 +374,10 @@ class BgJob(models.Model):
 
         :return: True if re-enqueued, False if failed permanently (overrides use this).
         """
-        error_msg = str(error)
+        error_msg = self._get_error_message(error)
+        # Business errors carry their own explanation; anything else needs its traceback
+        # in the server log, or a failure such as a MemoryError leaves no trace at all.
+        exc_info = error if isinstance(error, Exception) and not isinstance(error, UserError) else None
         self.retry_count += 1
         if self._is_transient_error(error):
             self.transient_retry_count += 1
@@ -392,6 +407,7 @@ class BgJob(models.Model):
                 self.name,
                 self.transient_retry_count,
                 error_msg,
+                exc_info=exc_info,
             )
             return self._give_up(error_msg)
 
@@ -399,9 +415,11 @@ class BgJob(models.Model):
         non_transient_attempts = self.retry_count - self.transient_retry_count
         if non_transient_attempts < self.max_retries:
             self.enqueue()
-            _logger.warning("Job %s failed, scheduling retry #%d: %s", self.name, self.retry_count, error_msg)
+            _logger.warning(
+                "Job %s failed, scheduling retry #%d: %s", self.name, self.retry_count, error_msg, exc_info=exc_info
+            )
             return True
-        _logger.error("Job %s failed permanently: %s", self.name, error_msg)
+        _logger.error("Job %s failed permanently: %s", self.name, error_msg, exc_info=exc_info)
         return self._give_up(error_msg)
 
     def _give_up(self, error_msg: str) -> bool:
@@ -409,6 +427,20 @@ class BgJob(models.Model):
         self.fail(error_msg)
         self._get_next_jobs().cancel(message=_("Previous job in batch failed"))
         return False
+
+    @api.model
+    def _get_error_message(self, error: Exception | str) -> str:
+        """
+        Text stored on the job and sent to the user when it fails.
+
+        ``str(error)``, falling back to the exception type when it is empty: a ``MemoryError``
+        has no message, and used to leave the job with a blank error and a "Job X failed:"
+        notification. A non-empty message is kept as is because overrides compare it with
+        ``str(error)`` (``saas_provider_upgrade`` does, to avoid posting an error twice).
+        """
+        if not isinstance(error, BaseException):
+            return error
+        return str(error) or type(error).__name__
 
     @api.model
     def _is_transient_error(self, error: Exception | str) -> bool:
